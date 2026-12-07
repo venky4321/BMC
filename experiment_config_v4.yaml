@@ -1,0 +1,152 @@
+# Experiment configuration for:
+# Dataset: SeizeIT2, OpenNeuro ds005873 (https://openneuro.org/datasets/ds005873).
+# "Brain-Heart Coupling as a Self-Supervisory Signal: Quality-Gated Test-Time Adaptation
+#  for Low-False-Alarm Wearable Seizure Detection"  (SeizeIT2)
+# Values marked (default) are engineering defaults, not values taken from the paper.
+
+seed: 0
+device: cuda            # auto | cpu | cuda  (v2: RTX 3050, ~31 s/epoch vs ~356 s on CPU)
+
+data:
+  processed_root: ./data/processed   # cache built by data/download_stream.py from OpenNeuro ds005873 (override: --processed-root)
+  bg_keep_train: null           # null = use the cache as stored (train 0.25); a value < stored keeps a deterministic subset
+  bg_keep_test: null            # null = use the cache as stored (test 1.0)
+  eval_stride_s: 10.0           # B2 benchmark (results/benchmark.json, CPU): at 5 s stride ~1.9M test windows x (24 s feature + 2 s fwd + 2.4 s TTA)/1000 = ~13 h features + ~9.6 h passes, ~30 h total vs 36 h cap; 10 s stride halves it (~17 h)
+  feature_cache: true           # per-segment SQI / EEG score / HR cache in <processed_root>/_feat
+  fs: 128
+  window_s: 10.0
+  stride_s: 5.0
+  min_overlap: 0.5
+  max_patients: null            # null = all 125 patients
+  split: official               # official | loco   (loco = leave-one-patient-group-out over proxy groups group1..group5; real centres are not public)
+  split_seed: 0                # seed of the patient-level train/validation carve (fixed across training seeds)
+  val_frac: 0.15                # patient-level validation share used for LOCO folds
+
+training:
+  epochs: 30                    # v2: GPU; v1 stopped at 8 with validation AUPRC still rising
+  batch_size: 64
+  lr: 0.001
+  weight_decay: 0.0001
+  neg_ratio: 5.0
+  neg_pool_ratio: 10.0        # interictal windows kept in RAM per ictal training window (seeded subsample at stacking time)
+  val_neg_cap: 20000            # max validation windows used for early stopping (all ictal + sampled interictal)
+  pos_weight: 2.0
+  patience: 8
+  modality_dropout: 0.1
+  pretrain_epochs: 3            # foundation-style baseline only (no public weights are loaded)
+  pretrain_mask_ratio: 0.5
+
+coupling:
+  eeg_thr: 1.0                  # threshold on label-free ictal EEG score that opens an event
+  max_gap: 1
+  personalise: true             # update the lag prior online from high-confidence events
+  personalise_block: 60         # windows per causal block (5 min at 5 s stride)
+  personalise_min_score: 0.7
+  scorer:
+    max_lag_s: 60.0
+    hr_delay_s: 4.0
+    z0: 3.0
+    k: 1.5
+    min_sd_bpm: 3.0
+    baseline_s: 120.0
+    guard_s: 10.0
+
+tta:
+  sqi_thr: 0.6
+  coupling_thr: 0.5
+  coupling_neg: 0.1
+  p_pos: 0.3
+  p_neg: 0.1
+  lr: 0.0001
+  steps_per_chunk: 1
+  chunk: 60
+  ce_weight: 1.0
+  entropy_weight: 0.5
+  anchor_weight: 1.0
+  max_step_norm: 0.05
+  max_total_drift: 1.0
+  min_selected: 4
+  min_selected_pos: 1
+  max_pos_rate: 0.25
+  rate_chunks: 3
+  filter: quality_coupling     # quality_coupling (ours) | coupling_only | quality_only | confidence_only (overridden per method)
+  conf_pos: 0.5                 # positive threshold on P(seizure) for filters without coupling
+
+uncertainty:
+  mc_samples: 20                # B2: MC head passes cost ~0.1 s/1000 windows (forward_mc20 2.0 vs mc5 2.0 s/1000), so 20 fits
+  lam: 1.0                      # (unused in v2: lam is chosen on validation from lam_grid) alarm score = p_mean - lam * p_std
+  lam_grid: [0.0, 0.25, 0.5, 1.0]  # chosen per method by full-validation-stream AUPRC
+
+# TTA lr / steps_per_chunk / p_pos are chosen on the validation TTA pass only (filter quality_coupling), then used by all TTA methods.
+tta_tuning:
+  enabled: true
+  lr: [0.0001, 0.001]
+  steps_per_chunk: [1, 3]
+  p_pos: [0.1, 0.3, 0.5]
+alarms:
+  budgets_fa_per_24h: [1.0, 2.0, 3.0]
+  min_consecutive: 1
+  refractory_s: 300.0           # (default) suppress repeat alarms for 5 min
+  pre_s: 30.0                   # (default) alarm up to 30 s before onset counts as detection
+  post_s: 60.0                  # (default) alarm up to 60 s after offset counts as detection
+  bootstrap: 200
+
+# ours = quality+coupling-gated TTA; ours_no_tta = same source net without TTA; tta_* = TTA filter ablations (N3);
+# no_uncertainty = ours with lam=0 (T kept); no_temperature = ours with T=1 (lam as chosen); no_quality_gate = inference-time ablation (SQI forced to 1).
+# Aliases written to the results: tta_quality_coupling = ours, no_tta = ours_no_tta.
+methods: [ours_no_tta, fixed_late_fusion]
+
+output:
+  dir: ../results/official_v4
+
+# Used only with --synthetic (fast smoke test)
+synthetic:
+  n_patients: 6
+  n_centres: 3
+  duration_s: 900
+  epochs: 2
+  pretrain_epochs: 1
+  mc_samples: 3
+  bootstrap: 20
+  tta_chunk: 30
+
+# ---- v3 additions (read by code/run_v3.py only; main.py ignores them) ----
+veto:                           # coupling-consistency alarm veto (grid chosen on validation only; "off" is a grid member)
+  modes: [hard, soft]
+  horizon_s: [30, 60]           # H: look-ahead after the window start; alarm time is shifted by H
+  z_thr: [1.5, 2.5]             # HR-rise z threshold (noise-SD units) for a consistent window
+  lag_window: [prior, full]     # prior = mu +- k*sigma of the patient's lag prior; full = [0, H - hr_delay]
+  soft_b: [0.1, 0.3]            # penalty B in s' = s - B*(1-c)*g (soft mode)
+  prior_k: 2.0
+  prior_sigma_floor_s: 4.0
+  hr_delay_s: 4.0
+  min_sd_bpm: 3.0
+  baseline_s: 120.0
+  guard_s: 10.0
+  sqi_thr: 0.6
+  sqi_frac: 0.8
+  sqi_back_s: 120.0
+  conf_score: 0.5               # alarm score above which an alarm is "confident" and may update the lag prior
+  update_gap_s: 60.0
+  hard_b: 1000.0
+tta_bg:                         # background-only test-time adaptation (no positive pseudo-labels)
+  sqi_thr: 0.6
+  p_neg: 0.1
+  p_alert: 0.3
+  w_cons: 1.0
+  guard_s: 60.0
+  alert_shift_reset: -0.5
+  lr: 0.0001
+  steps_per_chunk: 1
+  grid_a: {lr: [0.0001, 0.001], p_neg: [0.05, 0.1]}
+  grid_b: {steps_per_chunk: [1], w_cons: [0.0, 1.0]}
+
+# ---- v4 additions (read by code/run_v4.py and code/train_v4.py only) ----
+v4:
+  smooth_k_grid: [1, 3, 6]      # causal mean of the last k window scores (10 s stride), chosen on validation
+  min_rel_gain: 0.05            # a variant must beat the baseline validation AUPRC by this relative margin
+  screen_variants: [aug, negmore, hardneg]
+  negmore: {neg_ratio: 20.0, neg_pool_ratio: 20.0}   # pool 30 -> 20: RAM limit (3.5 GB free), see progress_v4.md
+  aug: {shift_s: 2.0, noise_sd: 0.05, eeg_drop_p: 0.1, ecg_flip_p: 0.5}
+  hardneg: {start_epoch: 3, refresh_every: 3, top_frac: 0.2, hard_share: 0.5}
+  combo: {epochs: 40, patience: 10, cosine: true}
